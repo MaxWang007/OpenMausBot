@@ -50,6 +50,7 @@ interface Window {
   nextPingAt: number | null;
   inflight: AbortController | null;
   paused: boolean;
+  emptyRetried: boolean;
 }
 
 export function fmtTokens(n: number): string {
@@ -72,6 +73,10 @@ export function createCacheKeepWarm(deps: KeepWarmDeps) {
     w.pending = null;
     w.nextPingAt = null;
   };
+
+  const cacheGone = (read: number, write: number) =>
+    `the ping read ${fmtTokens(read)} and wrote ${fmtTokens(write)} tokens: the cache was already gone`;
+  const busyExpired = "the bot stayed busy until the cache window expired";
 
   const end = (w: Window, why: string | null) => {
     disarm(w);
@@ -108,7 +113,7 @@ export function createCacheKeepWarm(deps: KeepWarmDeps) {
     const ineligible = deps.ineligible(w.target);
     if (ineligible) return end(w, ineligible);
     if (deps.overBudget()) return end(w, "the workspace's monthly spend limit is reached");
-    if (deps.busy(w.target)) return retryLater(w, now);
+    if (deps.busy(w.target)) return retryLater(w, now, busyExpired);
     const controller = new AbortController();
     w.inflight = controller;
     let result: KeepWarmPingResult;
@@ -124,8 +129,13 @@ export function createCacheKeepWarm(deps: KeepWarmDeps) {
     }
     if (disposed || windows.get(w.target.threadId) !== w || controller.signal.aborted) return;
     if (!result.ok) {
-      if (result.busy) return retryLater(w, deps.now());
+      if (result.busy) return retryLater(w, deps.now(), busyExpired);
       return end(w, result.reason);
+    }
+    if (result.cacheRead === 0 && result.cacheWrite === 0) {
+      if (w.emptyRetried) return end(w, cacheGone(result.cacheRead, result.cacheWrite));
+      w.emptyRetried = true;
+      return retryLater(w, deps.now(), cacheGone(result.cacheRead, result.cacheWrite));
     }
     const warm = pingWasWarm(result.cacheRead, result.cacheWrite);
     lastPing.set(w.target.threadId, {
@@ -133,16 +143,17 @@ export function createCacheKeepWarm(deps: KeepWarmDeps) {
       ping: { at: now, read: result.cacheRead, write: result.cacheWrite, costUsd: result.costUsd },
     });
     if (!warm) {
-      return end(w, `the ping read ${fmtTokens(result.cacheRead)} and wrote ${fmtTokens(result.cacheWrite)} tokens: the cache was already gone`);
+      return end(w, cacheGone(result.cacheRead, result.cacheWrite));
     }
+    w.emptyRetried = false;
     w.lastRequestAt = now;
     arm(w);
   };
 
-  const retryLater = (w: Window, now: number) => {
+  const retryLater = (w: Window, now: number, why: string) => {
     disarm(w);
     const untilCold = w.lastRequestAt + CACHE_TTL_MS - now;
-    if (untilCold <= BUSY_RETRY_MS || now + BUSY_RETRY_MS >= w.deadline) return end(w, null);
+    if (untilCold <= BUSY_RETRY_MS || now + BUSY_RETRY_MS >= w.deadline) return end(w, why);
     w.nextPingAt = now + BUSY_RETRY_MS;
     w.pending = deps.after(BUSY_RETRY_MS, () => { void ping(w); });
     deps.changed(w.target);
@@ -162,6 +173,11 @@ export function createCacheKeepWarm(deps: KeepWarmDeps) {
     noteTurnCompleted(target: KeepWarmTarget, turn: { ok: boolean; stopReason?: string | null; contextTokens?: number }): void {
       if (disposed) return;
       let existing = windows.get(target.threadId);
+      if (existing && (!turn.ok || (turn.contextTokens ?? 0) < MIN_CONTEXT_TOKENS)) {
+        existing.paused = false;
+        arm(existing);
+        return;
+      }
       const hadStopped = stoppedWhy.delete(target.threadId);
       const windowMs = deps.windowMs(target.botId);
       const quiet = (w: Window | undefined) => {
@@ -181,11 +197,12 @@ export function createCacheKeepWarm(deps: KeepWarmDeps) {
         existing = undefined;
       }
       const now = deps.now();
-      const w: Window = existing ?? { target, deadline: 0, lastRequestAt: now, pending: null, nextPingAt: null, inflight: null, paused: false };
+      const w: Window = existing ?? { target, deadline: 0, lastRequestAt: now, pending: null, nextPingAt: null, inflight: null, paused: false, emptyRetried: false };
       w.target = target;
       w.deadline = now + windowMs;
       w.lastRequestAt = now;
       w.paused = false;
+      w.emptyRetried = false;
       windows.set(target.threadId, w);
       deps.hold(target, w.deadline);
       arm(w);

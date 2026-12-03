@@ -95,20 +95,52 @@ describe("cache keep-warm", () => {
     expect(h.liveTimers()).toBe(0);
   });
 
-  it("stops when a ping reads nothing or writes a tenth of what it read", async () => {
+  it("stops when a ping shows the cache is already cold", async () => {
     expect(pingWasWarm(150_000, 14_999)).toBe(true);
     expect(pingWasWarm(150_000, 15_000)).toBe(false);
     expect(pingWasWarm(0, 0)).toBe(false);
-    for (const cold of [{ ...WARM, cacheRead: 0, cacheWrite: 0 }, { ...WARM, cacheRead: 100_000, cacheWrite: 10_000 }]) {
+    for (const cold of [{ ...WARM, cacheRead: 100_000, cacheWrite: 10_000 }, { ...WARM, cacheRead: 0, cacheWrite: 1 }]) {
       const h = harness();
-      h.reply(cold as KeepWarmPingResult);
+      h.reply(cold);
       h.keepWarm.noteTurnCompleted(T, BIG);
-      await h.advance(3 * 60 * MIN);
+      await h.advance(PING_AFTER_MS + BUSY_RETRY_MS);
       expect(h.pings).toHaveLength(1);
       expect(h.booked).toHaveLength(1);
       expect(h.keepWarm.status("t1")).toMatchObject({ state: "stopped", stopped: expect.stringContaining("the cache was already gone") });
       expect(h.holds.at(-1)).toBeNull();
+      expect(h.liveTimers()).toBe(0);
     }
+  });
+
+  it("retries a ping that read and wrote nothing once", async () => {
+    const empty: KeepWarmPingResult = { ...WARM, cacheRead: 0, cacheWrite: 0 };
+    const recovered = harness();
+    recovered.reply(empty, WARM, empty, WARM);
+    recovered.keepWarm.noteTurnCompleted(T, BIG);
+    await recovered.advance(PING_AFTER_MS);
+    expect(recovered.pings).toHaveLength(1);
+    expect(recovered.keepWarm.status("t1")).toMatchObject({ state: "warm" });
+    expect(recovered.keepWarm.status("t1")?.last).toBeUndefined();
+    await recovered.advance(BUSY_RETRY_MS);
+    expect(recovered.pings).toHaveLength(2);
+    expect(recovered.booked).toHaveLength(2);
+    expect(recovered.keepWarm.status("t1")).toMatchObject({ state: "warm", last: { read: 154_000, write: 30 } });
+    await recovered.advance(PING_AFTER_MS);
+    expect(recovered.pings).toHaveLength(3);
+    expect(recovered.keepWarm.status("t1")).toMatchObject({ state: "warm", last: { read: 154_000, write: 30 } });
+    await recovered.advance(BUSY_RETRY_MS);
+    expect(recovered.pings).toHaveLength(4);
+    expect(recovered.keepWarm.status("t1")).toMatchObject({ state: "warm", last: { read: 154_000, write: 30 } });
+
+    const twice = harness();
+    twice.reply(empty, empty);
+    twice.keepWarm.noteTurnCompleted(T, BIG);
+    await twice.advance(PING_AFTER_MS + BUSY_RETRY_MS);
+    expect(twice.pings).toHaveLength(2);
+    expect(twice.booked).toHaveLength(2);
+    expect(twice.keepWarm.status("t1")).toEqual({ state: "stopped", stopped: "the ping read 0 and wrote 0 tokens: the cache was already gone" });
+    expect(twice.holds.at(-1)).toBeNull();
+    expect(twice.liveTimers()).toBe(0);
   });
 
   it("stops on a failed ping and on the account's usage limit, booking nothing", async () => {
@@ -174,8 +206,46 @@ describe("cache keep-warm", () => {
     stuck.keepWarm.noteTurnCompleted(T, BIG);
     await stuck.advance(CACHE_TTL_MS);
     expect(stuck.pings).toEqual([]);
-    expect(stuck.keepWarm.status("t1")).toBeUndefined();
+    expect(stuck.keepWarm.status("t1")).toEqual({ state: "stopped", stopped: "the bot stayed busy until the cache window expired" });
     expect(stuck.liveTimers()).toBe(0);
+
+    const deadline = harness();
+    deadline.state.busy = true;
+    deadline.state.windowMs = 55 * MIN;
+    deadline.keepWarm.noteTurnCompleted(T, BIG);
+    await deadline.advance(55 * MIN);
+    expect(deadline.pings).toEqual([]);
+    expect(deadline.keepWarm.status("t1")).toEqual({ state: "stopped", stopped: "the bot stayed busy until the cache window expired" });
+    expect(deadline.liveTimers()).toBe(0);
+  });
+
+  it("keeps an open window when a later turn fails or is too small", async () => {
+    const turns: Array<{ ok: boolean; contextTokens?: number }> = [
+      { ok: false, contextTokens: 200_000 },
+      { ok: false },
+      { ok: true, contextTokens: MIN_CONTEXT_TOKENS - 1 },
+      { ok: true },
+    ];
+    for (const turn of turns) {
+      const h = harness();
+      h.keepWarm.noteTurnCompleted(T, BIG);
+      await h.advance(PING_AFTER_MS);
+      const pingAt = 1_000_000 + PING_AFTER_MS;
+      expect(h.pings).toHaveLength(1);
+      h.keepWarm.noteTurnStarted("t1");
+      await h.advance(10 * MIN);
+      h.keepWarm.noteTurnCompleted(T, turn);
+      expect(h.keepWarm.status("t1")).toEqual({
+        state: "warm",
+        until: 1_000_000 + 3 * 60 * MIN,
+        nextPingAt: pingAt + PING_AFTER_MS,
+        last: { at: pingAt, read: 154_000, write: 30, costUsd: 0.05 },
+      });
+      expect(h.holds).toEqual([1_000_000 + 3 * 60 * MIN]);
+      await h.advance(PING_AFTER_MS - 10 * MIN);
+      expect(h.pings).toHaveLength(2);
+      expect(h.keepWarm.status("t1")).toMatchObject({ state: "warm", last: { read: 154_000, write: 30 } });
+    }
   });
 
   it("stops at the spend cap, and when the engine is no longer eligible", async () => {
